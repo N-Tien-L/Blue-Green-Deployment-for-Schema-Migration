@@ -1,0 +1,54 @@
+services:
+  db-blue:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: blue_user
+      POSTGRES_PASSWORD: blue_password
+      POSTGRES_DB: product_db_v1
+    ports:
+      - "5432:5432"
+    volumes:
+      - blue_data:/var/lib/postgresql/data
+
+  db-green:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: green_user
+      POSTGRES_PASSWORD: green_password
+      POSTGRES_DB: product_db_v2
+    ports:
+      - "5433:5432"
+    volumes:
+      - green_data:/var/lib/postgresql/data
+
+  prometheus:
+    image: prom/prometheus:v2.52.0
+    ports:
+      - "9090:9090"
+    volumes:
+      - type: bind
+        source: ./monitoring/prometheus
+        target: /etc/prometheus
+        read_only: true
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+
+  grafana:
+    image: grafana/grafana:10.4.3
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+
+volumes:
+  blue_data:
+  green_data:
+  grafana_data:
