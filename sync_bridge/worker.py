@@ -1,6 +1,7 @@
 import asyncio
 import os
 import logging
+from datetime import datetime
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy import Column, Integer, String, select, text
@@ -68,6 +69,54 @@ async def sync_green_product_id_sequence(green_session: AsyncSession):
         )
     """))
 
+async def fill_gaps(blue_session: AsyncSession, green_session: AsyncSession):
+    """
+    Tìm và sync các record bị thiếu (gaps) trong Green DB.
+    Xảy ra khi Blue có transaction chưa commit tại thời điểm sync batch trước,
+    dẫn đến record bị bỏ qua vĩnh viễn vì last_synced_id đã vượt qua.
+    """
+    last_id = await get_last_synced_id(green_session)
+    
+    # Lấy tất cả ID từ Blue và Green (đến last_id), rồi so sánh để tìm gaps
+    blue_ids_result = await blue_session.execute(
+        text("SELECT id FROM products WHERE id <= :last_id ORDER BY id"),
+        {"last_id": last_id}
+    )
+    blue_ids = set(row[0] for row in blue_ids_result.fetchall())
+    
+    green_ids_result = await green_session.execute(
+        text("SELECT id FROM products WHERE id <= :last_id ORDER BY id"),
+        {"last_id": last_id}
+    )
+    green_ids = set(row[0] for row in green_ids_result.fetchall())
+    
+    missing_ids = blue_ids - green_ids
+    
+    if not missing_ids:
+        return 0
+    
+    logger.info(f"[GAP FILL] Phát hiện {len(missing_ids)} record(s) bị thiếu trong Green. Đang sync lại...")
+    
+    # Lấy tất cả các record bị thiếu từ Blue DB trong 1 query duy nhất bằng toán tử IN
+    result = await blue_session.execute(
+        select(ProductV1).where(ProductV1.id.in_(list(missing_ids)))
+    )
+    missing_products = result.scalars().all()
+    
+    for prod in missing_products:
+        green_prod = ProductV2(
+            id=prod.id,
+            name=prod.name,
+            price_amount=prod.price,
+            currency="USD"
+        )
+        await green_session.merge(green_prod)
+    
+    await green_session.flush()
+    await green_session.commit()
+    logger.info(f"[GAP FILL] Đã sync thành công {len(missing_ids)} record(s) bị thiếu.")
+    return len(missing_ids)
+
 async def sync_data():
     # Chờ cho cả 2 database sẵn sàng hoạt động
     max_retries = 10
@@ -84,6 +133,8 @@ async def sync_data():
             logger.warning(f"Đang chờ các cơ sở dữ liệu sẵn sàng (lần thử {i+1}/{max_retries})... {e}")
             await asyncio.sleep(5)
 
+    total_synced_records = 0
+    gap_fill_interval = 0  # Đếm số vòng lặp để chạy gap fill định kỳ
     while True:
         try:
             async with BlueSessionLocal() as blue_session:
@@ -112,12 +163,31 @@ async def sync_data():
                         await green_session.flush()
                         await sync_green_product_id_sequence(green_session)
                         await update_last_synced_id(green_session, max_id)
-                        logger.info(f"Đã đồng bộ {len(new_products)} sản phẩm đến ID {max_id}")
+                        total_synced_records += len(new_products)
+                        logger.info(f"[SYNC STATS] Batch thành công: {len(new_products)} record(s) | Tổng số record đã sync: {total_synced_records} | ID cao nhất: {max_id}")
+                    else:
+                        # Không có record mới -> kiểm tra gaps
+                        # Chạy gap fill mỗi 5 vòng idle (0.5s) để tránh query quá nhiều
+                        gap_fill_interval += 1
+                        if gap_fill_interval >= 5:
+                            gap_fill_interval = 0
+                            filled = await fill_gaps(blue_session, green_session)
+                            if filled > 0:
+                                total_synced_records += filled
                     
         except Exception as e:
             logger.error(f"Lỗi đồng bộ: {e}")
-            
-        await asyncio.sleep(1)
+        
+        # Ghi heartbeat file de liveness probe kiem tra
+        # Dat truoc asyncio.sleep(1) de dam bao file duoc update lien tuc
+        heartbeat_path = os.getenv("SYNC_HEARTBEAT_FILE", "/tmp/sync_heartbeat")
+        try:
+            with open(heartbeat_path, "w") as f:
+                f.write(f"last_sync={datetime.now().isoformat()}\n")
+        except Exception as e:
+            logger.warning(f"Khong the ghi heartbeat file: {e}")
+        
+        await asyncio.sleep(0.1)
 
 if __name__ == "__main__":
     try:

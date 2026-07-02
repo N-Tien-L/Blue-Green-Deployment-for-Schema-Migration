@@ -10,3 +10,9 @@ scrape_configs:
       # minikube tunnel
       - targets:
           - host.docker.internal:80
+
+  # Kube State Metrics (Pod startup time, deployment status, etc.)
+  - job_name: kube-state-metrics
+    static_configs:
+      - targets:
+          - kube-state-metrics:8080

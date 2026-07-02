@@ -1,0 +1,21 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api-blue-pdb
+spec:
+  minAvailable: 1  # Luon co it nhat 1 pod available
+  selector:
+    matchLabels:
+      app: product-api
+      track: blue
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api-green-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: product-api
+      track: green

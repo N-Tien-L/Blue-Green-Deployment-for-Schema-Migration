@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sync-bridge
+  labels:
+    app: sync-bridge
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sync-bridge
+  template:
+    metadata:
+      labels:
+        app: sync-bridge
+    spec:
+      containers:
+      - name: sync-bridge
+        image: sync-bridge:latest
+        imagePullPolicy: Never
+        env:
+        - name: BLUE_DB_URL
+          value: "postgresql+asyncpg://blue_user:blue_password@host.minikube.internal:5432/product_db_v1"
+        - name: GREEN_DB_URL
+          value: "postgresql+asyncpg://green_user:green_password@host.minikube.internal:5433/product_db_v2"
+        - name: SYNC_HEARTBEAT_FILE
+          value: "/tmp/sync_heartbeat"
+        # Meaningful liveness probe: kiem tra file heartbeat co duoc update trong 60s gan nhat (60x sync interval)
+        livenessProbe:
+          exec:
+            command:
+              - sh
+              - -c
+              - "test $(find /tmp/sync_heartbeat -mmin -1 2>/dev/null | wc -l) -gt 0"
+          initialDelaySeconds: 30
+          periodSeconds: 30
+          timeoutSeconds: 5
+          failureThreshold: 3
+        # Readiness probe: kiem tra DB connections co song khong
+        readinessProbe:
+          exec:
+            command:
+              - python
+              - /app/check_ready.py
+          initialDelaySeconds: 15
+          periodSeconds: 15
+          timeoutSeconds: 5
+          failureThreshold: 3
+        resources:
+          requests:
+            cpu: "50m"
+            memory: "64Mi"
+          limits:
+            cpu: "200m"
+            memory: "256Mi"
+        volumeMounts:
+          - name: tmp
+            mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

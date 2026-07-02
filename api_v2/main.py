@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy import Column, Integer, String, text
 from prometheus_fastapi_instrumentator import Instrumentator
-from prometheus_client import Gauge
+from prometheus_client import Gauge, Counter
 import os
 import asyncio
 from sqlalchemy.exc import OperationalError
@@ -19,6 +19,12 @@ APP_INFO = Gauge(
     ["version", "track", "schema"],
 )
 APP_INFO.labels(version=APP_VERSION, track=DEPLOYMENT_TRACK, schema="v2").set(1)
+
+TX_COUNTER = Counter(
+    "api_transactions_total",
+    "Total logical transactions handled by the API",
+    ["operation", "status"],
+)
 
 engine = create_async_engine(DATABASE_URL, echo=True, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, class_=AsyncSession)
@@ -98,14 +104,24 @@ async def health(db: AsyncSession = Depends(get_db)):
 
 @app.post("/products", response_model=ProductResponse)
 async def create_product(product: ProductCreate, db: AsyncSession = Depends(get_db)):
-    db_product = ProductV2(name=product.name, price_amount=product.price_amount, currency=product.currency)
-    db.add(db_product)
-    await db.commit()
-    await db.refresh(db_product)
-    return db_product
+    try:
+        db_product = ProductV2(name=product.name, price_amount=product.price_amount, currency=product.currency)
+        db.add(db_product)
+        await db.commit()
+        await db.refresh(db_product)
+        TX_COUNTER.labels(operation="create_product", status="success").inc()
+        return db_product
+    except Exception:
+        TX_COUNTER.labels(operation="create_product", status="fail").inc()
+        raise
 
 @app.get("/products", response_model=list[ProductResponse])
 async def read_products(db: AsyncSession = Depends(get_db)):
-    from sqlalchemy import select
-    result = await db.execute(select(ProductV2))
-    return result.scalars().all()
+    try:
+        from sqlalchemy import select
+        result = await db.execute(select(ProductV2))
+        TX_COUNTER.labels(operation="read_products", status="success").inc()
+        return result.scalars().all()
+    except Exception:
+        TX_COUNTER.labels(operation="read_products", status="fail").inc()
+        raise

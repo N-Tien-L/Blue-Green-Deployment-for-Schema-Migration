@@ -1,0 +1,64 @@
+graph TB
+    subgraph Host["HOST MACHINE"]
+        K6[k6 Load Tests<br/>50+ VUs]
+    end
+
+    subgraph Minikube["MINIKUBE CLUSTER"]
+        subgraph API["product-api-service (LoadBalancer:80)"]
+            LB[Load Balancer<br/>selector: app=product-api<br/>track=blue or green]
+        end
+
+        subgraph BlueTrack["BLUE TRACK (v1)"]
+            subgraph APIBlue["api-blue Deployment"]
+                AB1[Pod 1<br/>:8000]
+                AB2[Pod 2<br/>:8000]
+            end
+            subgraph DBBlue["db-blue (Docker Compose)"]
+                DB1[(PostgreSQL<br/>:5432<br/>product_db_v1)]
+            end
+            AB1 <--> DB1
+            AB2 <--> DB1
+        end
+
+        subgraph GreenTrack["GREEN TRACK (v2)"]
+            subgraph APIGreen["api-green Deployment"]
+                AG1[Pod 1<br/>:8000]
+                AG2[Pod 2<br/>:8000]
+            end
+            subgraph DBGreen["db-green (Docker Compose)"]
+                DB2[(PostgreSQL<br/>:5433<br/>product_db_v2)]
+            end
+            AG1 <--> DB2
+            AG2 <--> DB2
+        end
+
+        subgraph Bridge["SYNC BRIDGE"]
+            SB[sync-bridge<br/>Pod<br/>:8001]
+        end
+
+        subgraph Monitoring["MONITORING STACK"]
+            PROM[Prometheus<br/>:9090]
+            GRAF[Grafana<br/>:3000]
+            KSM[kube-state-metrics<br/>:8080]
+            HPA[HorizontalPod<br/>Autoscaler<br/>1-5 pods]
+            PDB[PodDisruption<br/>Budget<br/>min 1 pod]
+        end
+
+        LB --> AB1
+        LB --> AB2
+        LB --> AG1
+        LB --> AG2
+        DB1 -.->|poll every 1s| SB
+        SB -.->|transform & sync| DB2
+    end
+
+    K6 -->|HTTP requests| LB
+    PROM --> KSM
+    PROM --> AB1
+    PROM --> AG1
+    PROM --> SB
+    GRAF --> PROM
+    HPA -.->|scale| AB1
+    HPA -.->|scale| AB2
+    HPA -.->|scale| AG1
+    HPA -.->|scale| AG2

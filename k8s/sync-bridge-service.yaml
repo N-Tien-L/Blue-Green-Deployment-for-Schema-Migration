@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: sync-bridge
+  labels:
+    app: sync-bridge
+spec:
+  clusterIP: None  # Headless service (sync-bridge khong can load balancing)
+  selector:
+    app: sync-bridge
+  ports:
+  - port: 8001
+    name: metrics  # Cho Prometheus scrape
