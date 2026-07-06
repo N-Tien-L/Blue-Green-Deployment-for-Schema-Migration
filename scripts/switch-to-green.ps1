@@ -35,13 +35,14 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-# ---------- Bước 2: Khóa Blue DB (Read-Only) ----------
+# ---------- Bước 2: Khóa Blue DB (Read-Only) - PHẢI KHÓA TRƯỚC KHI CAPTURE STATE ----------
 Write-Host "Locking Blue DB (Read-Only)..."
 python (Join-Path $PSScriptRoot "..\cutover_helper.py") --lock
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Failed to lock Blue DB. Aborting cutover (nothing to roll back yet)."
     exit 1
 }
+Write-Host "[OK] Write locked. Blue DB is read-only. API_V1 will throw errors on POST."
 
 # ---------- Bước 3: Xác định container Blue / Green ----------
 $blueContainer  = (docker ps --filter "name=db-blue"  --format "{{.ID}}" | Select-Object -First 1)
@@ -51,7 +52,22 @@ if (-not ($blueContainer -and $greenContainer)) {
     Abort-Cutover "Could not locate db-blue or db-green Docker containers (check Docker context / Minikube docker-env)."
 }
 
-# ---------- Bước 4: Poll cho tới khi dữ liệu hội tụ (thay vì sleep cố định) ----------
+# ---------- Bước 4: Capture baseline SAU KHI đã lock - Blue không còn thay đổi ----------
+# NOTE: Blue phải bị LOCK trước khi capture state để tránh race condition với k6 đang chạy
+$blueCountAtLock = ((docker exec -i $blueContainer psql -U blue_user -d product_db_v1 -t -c "SELECT COUNT(*) FROM products;") -join "`n").Trim()
+$blueMaxIdAtLock = ((docker exec -i $blueContainer psql -U blue_user -d product_db_v1 -t -c "SELECT COALESCE(MAX(id), 0) FROM products;") -join "`n").Trim()
+Write-Host "  [LOCK SNAPSHOT] Blue count=$blueCountAtLock, max_id=$blueMaxIdAtLock"
+
+# Xóa orphan records trên Green (dư data từ demo trước hoặc data xen kẽ)
+$greenExtraCount = ((docker exec -i $greenContainer psql -U green_user -d product_db_v2 -t -c "SELECT COUNT(*) FROM products WHERE id > $blueMaxIdAtLock;") -join "`n").Trim()
+
+if ([int]$greenExtraCount -gt 0) {
+    Write-Host "  [CLEANUP] Green DB has $greenExtraCount orphan records (id > $blueMaxIdAtLock). Removing..."
+    docker exec -i $greenContainer psql -U green_user -d product_db_v2 -c "DELETE FROM products WHERE id > $blueMaxIdAtLock;"
+    Write-Host "  [CLEANUP] Done. Orphan records removed."
+}
+
+# ---------- Bước 5: Poll cho tới khi dữ liệu hội tụ ----------
 Write-Host "Waiting for Sync Worker to converge (polling every ${PollIntervalSeconds}s, max ${MaxSyncWaitSeconds}s)..."
 
 $elapsed   = 0
@@ -59,12 +75,19 @@ $isSynced  = $false
 $blueCount = $null; $greenCount = $null; $blueMax = $null; $greenMax = $null
 
 while ($elapsed -lt $MaxSyncWaitSeconds) {
-    $blueCount  = ((docker exec -i $blueContainer  psql -U blue_user  -d product_db_v1 -t -c "SELECT COUNT(*) FROM products;") -join "`n").Trim()
-    $greenCount = ((docker exec -i $greenContainer psql -U green_user -d product_db_v2 -t -c "SELECT COUNT(*) FROM products;") -join "`n").Trim()
+    # So sánh count với điều kiện id <= blueMaxIdAtLock để handle gaps trong Blue
+    $blueCount  = ((docker exec -i $blueContainer  psql -U blue_user  -d product_db_v1 -t -c "SELECT COUNT(*) FROM products WHERE id <= $blueMaxIdAtLock;") -join "`n").Trim()
+    $greenCount = ((docker exec -i $greenContainer psql -U green_user -d product_db_v2 -t -c "SELECT COUNT(*) FROM products WHERE id <= $blueMaxIdAtLock;") -join "`n").Trim()
     $blueMax    = ((docker exec -i $blueContainer  psql -U blue_user  -d product_db_v1 -t -c "SELECT COALESCE(MAX(id), 0) FROM products;") -join "`n").Trim()
     $greenMax   = ((docker exec -i $greenContainer psql -U green_user -d product_db_v2 -t -c "SELECT COALESCE(MAX(id), 0) FROM products;") -join "`n").Trim()
 
-    if ($blueCount -eq $greenCount -and $blueMax -eq $greenMax) {
+    # Verify Blue không thay đổi (nếu thay đổi = lock không hoạt động!)
+    if ($blueMax -ne $blueMaxIdAtLock) {
+        Write-Host "  [WARNING] Blue DB max_id changed from $blueMaxIdAtLock to $blueMax. Aborting for safety."
+        Abort-Cutover "Blue DB state changed during cutover. Lock may not be working correctly."
+    }
+
+    if ($blueCount -eq $greenCount) {
         $isSynced = $true
         break
     }
@@ -77,13 +100,13 @@ while ($elapsed -lt $MaxSyncWaitSeconds) {
 Write-Host "========================================="
 Write-Host "DATABASE COMPARISON BEFORE CUTOVER:"
 Write-Host "----------------------------------------"
-Write-Host "Blue DB  -> COUNT(*): $blueCount | MAX(id): $blueMax"
-Write-Host "Green DB -> COUNT(*): $greenCount | MAX(id): $greenMax"
+Write-Host "Blue DB  -> COUNT(*): $blueCount (id <= $blueMaxIdAtLock) | MAX(id): $blueMax"
+Write-Host "Green DB -> COUNT(*): $greenCount (id <= $blueMaxIdAtLock) | MAX(id): $greenMax"
 Write-Host "========================================="
 
 # ---------- Bước 5: Nếu không khớp sau khi hết thời gian chờ -> HỦY, không route ----------
 if (-not $isSynced) {
-    Abort-Cutover "Data did NOT converge after ${MaxSyncWaitSeconds}s (Blue: $blueCount/$blueMax, Green: $greenCount/$greenMax). Sync Worker may be failing."
+    Abort-Cutover "Data did NOT converge after ${MaxSyncWaitSeconds}s (Blue: $blueCount, Green: $greenCount for id <= $blueMaxIdAtLock). Sync Worker may be failing."
 }
 
 Write-Host "=> Data is FULLY SYNCED! Proceeding to route traffic to Green."

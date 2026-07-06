@@ -131,7 +131,7 @@ data:
           "pluginVersion": "10.4.3",
           "targets": [
             {
-              "expr": "(product_api_info{job=\"product-api\",track=\"blue\"} * 1) or (product_api_info{job=\"product-api\",track=\"green\"} * 2)",
+              "expr": "max((product_api_info{job=\"product-api-active\",track=\"blue\"} * 1) or (product_api_info{job=\"product-api-active\",track=\"green\"} * 2))",
               "legendFormat": "active track",
               "refId": "A"
             }
@@ -250,7 +250,7 @@ data:
           },
           "targets": [
             {
-              "expr": "sum by(instance) (rate(http_request_duration_seconds_count{job=\"product-api\"}[1m])) * on(instance) group_left(track) product_api_info",
+              "expr": "sum by(track) (rate(http_request_duration_seconds_count{job=\"product-api\"}[1m]))",
               "legendFormat": "requests ({{track}})",
               "refId": "A"
             }
@@ -323,7 +323,7 @@ data:
           "pluginVersion": "10.4.3",
           "targets": [
             {
-              "expr": "(product_api_info{job=\"product-api\",schema=\"v1\"} * 1) or (product_api_info{job=\"product-api\",schema=\"v2\"} * 2)",
+              "expr": "max((product_api_info{job=\"product-api-active\",schema=\"v1\"} * 1) or (product_api_info{job=\"product-api-active\",schema=\"v2\"} * 2))",
               "legendFormat": "active schema",
               "refId": "A"
             }
@@ -411,8 +411,8 @@ data:
           },
           "targets": [
             {
-              "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket{job=\"product-api\"}[1m])) by (le))",
-              "legendFormat": "p95",
+              "expr": "histogram_quantile(0.95, sum by(le, track) (rate(http_request_duration_seconds_bucket{job=\"product-api\"}[1m])))",
+              "legendFormat": "p95 ({{track}})",
               "refId": "A"
             }
           ],

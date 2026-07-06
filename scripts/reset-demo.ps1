@@ -32,15 +32,18 @@ Write-Host "     RESET BLUE-GREEN DEMO SYSTEM" -ForegroundColor Cyan
 Write-Host "==========================================" -ForegroundColor Cyan
 
 # ---------- Bước 0: Dừng K6 Load Test & Scale down Deployments ----------
-Write-Host "`n[0/6] Stopping K6 load test and scaling down deployments to prevent race conditions..."
+Write-Host "`n[0/7] Stopping K6 load test, removing HPA, and scaling down deployments..."
 Stop-Process -Name k6 -ErrorAction SilentlyContinue
+
+# Xóa HPA trước để tránh race condition khi scale up lại ở bước sau
+kubectl delete hpa api-blue-hpa api-green-hpa --ignore-not-found 2>$null
 
 kubectl scale deployment/api-blue --replicas=0
 kubectl scale deployment/api-green --replicas=0
 kubectl scale deployment/sync-bridge --replicas=0
 
 # ---------- Bước 1: Xóa và tạo lại Database ----------
-Write-Host "`n[1/6] Wiping and recreating Database..."
+Write-Host "`n[1/7] Wiping and recreating Database..."
 Push-Location (Join-Path $PSScriptRoot "..")
 
 docker compose down -v
@@ -58,14 +61,14 @@ if ($LASTEXITCODE -ne 0) {
 Pop-Location
 
 # ---------- Bước 2: Đưa K8s Service về lại Blue ----------
-Write-Host "`n[2/6] Restoring K8s Service to Blue..."
+Write-Host "`n[2/7] Restoring K8s Service to Blue..."
 kubectl apply -f (Join-Path $PSScriptRoot "..\k8s\service.yaml")
 if ($LASTEXITCODE -ne 0) {
     Fail-Reset "kubectl apply service.yaml failed. Service selector may still point to Green."
 }
 
 # ---------- Bước 3: Poll cho tới khi Postgres thật sự sẵn sàng (thay vì sleep cố định) ----------
-Write-Host "`n[3/6] Waiting for Postgres to become ready (polling every ${PollIntervalSeconds}s, max ${MaxDbReadyWaitSeconds}s)..."
+Write-Host "`n[3/7] Waiting for Postgres to become ready (polling every ${PollIntervalSeconds}s, max ${MaxDbReadyWaitSeconds}s)..."
 
 $elapsed = 0
 $dbReady = $false
@@ -98,28 +101,29 @@ if (-not $dbReady) {
 Write-Host "=> Postgres is up and accepting connections."
 
 # ---------- Xóa sạch dữ liệu (Bypass lỗi Docker Windows) ----------
-Write-Host "`n[3.5/6] Forcefully clearing old data (Bypassing Docker Windows volume cache bugs)..."
+Write-Host "`n[3.5/7] Forcefully clearing old data (Bypassing Docker Windows volume cache bugs)..."
 $blueContainer  = (docker ps --filter "name=db-blue"  --format "{{.ID}}" | Select-Object -First 1)
 $greenContainer = (docker ps --filter "name=db-green" --format "{{.ID}}" | Select-Object -First 1)
 
 if ($blueContainer -and $greenContainer) {
-    # Nếu bảng chưa tồn tại (volume thật sự được xóa sạch), lệnh này sẽ văng lỗi nhưng ta cứ ignore.
-    # Nếu bảng đã tồn tại (volume bị dính cache rác), lệnh này sẽ dọn sạch bóng.
-    docker exec $blueContainer psql -U blue_user -d product_db_v1 -c "TRUNCATE TABLE products RESTART IDENTITY;" 2>$null
-    docker exec $greenContainer psql -U green_user -d product_db_v2 -c "TRUNCATE TABLE products RESTART IDENTITY;" 2>$null
-    docker exec $greenContainer psql -U green_user -d product_db_v2 -c "TRUNCATE TABLE sync_state RESTART IDENTITY;" 2>$null
-    Write-Host "=> Data truncated explicitly."
+    # DROP TABLE thay vì TRUNCATE để đảm bảo 100% sạch.
+    # Docker Desktop Windows đôi khi không xóa sạch volume data khi `docker compose down -v`,
+    # khiến TRUNCATE chạy trên data "phantom" và sync_state giữ giá trị cũ.
+    # DROP TABLE phá hủy cả structure, buộc sync_bridge/api tạo lại bằng create_all().
+    docker exec $blueContainer  psql -U blue_user  -d product_db_v1 -c "DROP TABLE IF EXISTS products CASCADE;"
+    docker exec $greenContainer psql -U green_user -d product_db_v2 -c "DROP TABLE IF EXISTS products CASCADE; DROP TABLE IF EXISTS sync_state CASCADE;"
+    Write-Host "=> Tables dropped. They will be recreated by the apps on startup."
 }
 
 # ---------- Bước 4: Đảm bảo Blue DB ở chế độ Read/Write ----------
-Write-Host "`n[4/6] Ensuring Blue DB is Read/Write..."
+Write-Host "`n[4/7] Ensuring Blue DB is Read/Write..."
 python (Join-Path $PSScriptRoot "..\cutover_helper.py") --unlock
 if ($LASTEXITCODE -ne 0) {
     Write-Warning "Failed to explicitly unlock Blue DB. Since the volume was just recreated it should default to Read/Write, but please verify manually."
 }
 
-# ---------- Bước 5: Khởi động lại các Pods (Scale up) ----------
-Write-Host "`n[5/6] Scaling up Deployments and waiting for rollout..."
+# ---------- Bước 5: Khởi động lại các Pods (Scale up, KHÔNG có HPA) ----------
+Write-Host "`n[5/7] Scaling up Deployments and waiting for rollout (HPA disabled)..."
 kubectl scale deployment/api-blue --replicas=2
 kubectl scale deployment/api-green --replicas=2
 kubectl scale deployment/sync-bridge --replicas=1
@@ -133,8 +137,17 @@ if ($LASTEXITCODE -ne 0) { Fail-Reset "api-green did not roll out successfully."
 kubectl rollout status deployment/sync-bridge --timeout=90s
 if ($LASTEXITCODE -ne 0) { Fail-Reset "sync-bridge did not roll out successfully." }
 
-# ---------- Bước 6: Hoàn tất ----------
-Write-Host "`n[6/6] Verifying K8s Deployments..."
+# ---------- Bước 6: Re-apply HPA ----------
+Write-Host "`n[6/7] Re-applying HPA now that pods are stable..."
+Push-Location (Join-Path $PSScriptRoot "..")
+if (Test-Path "k8s/hpa.yaml") {
+    kubectl apply -f k8s/hpa.yaml
+    Write-Host "=> HPA re-applied successfully."
+}
+Pop-Location
+
+# ---------- Bước 7: Hoàn tất ----------
+Write-Host "`n[7/7] Verifying K8s Deployments..."
 Write-Host "=> All pods have successfully rolled out. Databases are initialized and ready."
 
 Write-Host "`n==========================================" -ForegroundColor Green
